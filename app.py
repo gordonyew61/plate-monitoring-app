@@ -11,7 +11,7 @@ st.set_page_config(page_title="AI 車牌即時監控系統", layout="wide")
 st.title("🚗 AI 智慧車牌免點擊即時自動監控系統")
 st.write("系統會自動啟動您的相機，不需手動按拍照，即可連續、即時偵測車牌。")
 
-# 初始化 OCR 讀取器 (CPU 模式)
+# 初始化 OCR 讀取器
 @st.cache_resource
 def load_ocr():
     return easyocr.Reader(['en'], gpu=False)
@@ -28,20 +28,23 @@ if "safe_history" not in st.session_state:
     st.session_state.safe_history = []
 
 # 側邊欄設定
-st.sidebar.header("⚙️ 系統設定面板")
-suspect_input = st.sidebar.text_input("🚨 監控問題車牌 (請用逗號分隔)", "PHE6789, TX9999")
-SUSPECT_PLATES = [x.strip().upper() for x in suspect_input.split(",") if x.strip()]
+try:
+    st.sidebar.header("⚙️ 系統設定面板")
+    suspect_input = st.sidebar.text_input("🚨 監控問題車牌 (請用逗號分隔)", "PHE6789, TX9999")
+    SUSPECT_PLATES = [x.strip().upper() for x in suspect_input.split(",") if x.strip()]
+except:
+    SUSPECT_PLATES = []
 
-# 主網頁排版 (左側：即時視訊，右側：結果)
+# 主網頁排版
 col1, col2 = st.columns([2, 1])
 
 with col1:
     st.subheader("📸 手機/電腦鏡頭即時串流")
     
-    # HTML5/JS 實時捕獲畫面並回傳 Base64
+    # 手機全響應式 RWD 視訊元件
     webcams_html = """
-    <div style="position: relative; width: 100%; max-width: 480px;">
-        <video id="video" width="480" height="360" autoplay playsinline style="border: 2px solid #333; display: block; -webkit-transform: scaleX(1); transform: scaleX(1);"></video>
+    <div style="position: relative; width: 100%; max-width: 640px; margin: 0 auto;">
+        <video id="video" width="100%" height="auto" autoplay playsinline style="border: 2px solid #333; display: block; border-radius: 8px; background-color: #000;"></video>
         <canvas id="canvas" width="640" height="480" style="display:none;"></canvas>
     </div>
     <script>
@@ -49,15 +52,22 @@ with col1:
         const canvas = document.getElementById('canvas');
         const context = canvas.getContext('2d');
 
-        // 優先呼叫後置環境鏡頭
-        navigator.mediaDevices.getUserMedia({
-            video: { facingMode: 'environment', width: { ideal: 640 }, height: { ideal: 480 } }
-        })
+        // 精準尋找後鏡頭
+        const constraints = {
+            video: { 
+                facingMode: { ideal: 'environment' },
+                width: { ideal: 640 },
+                height: { ideal: 480 }
+            }
+        };
+
+        navigator.mediaDevices.getUserMedia(constraints)
         .then((stream) => {
             video.srcObject = stream;
             video.play();
         })
         .catch((err) => {
+            // 備用方案：一般相機
             navigator.mediaDevices.getUserMedia({ video: true })
             .then((stream) => {
                 video.srcObject = stream;
@@ -67,23 +77,25 @@ with col1:
 
         function captureFrame() {
             if (video.readyState === video.HAVE_ENOUGH_DATA) {
+                // 確保寬高符合比例寫入 Canvas 避免失真
                 context.drawImage(video, 0, 0, 640, 480);
                 const dataURL = canvas.toDataURL('image/jpeg', 0.6);
                 window.parent.postMessage({type: 'streamlit:setComponentValue', value: dataURL}, '*');
             }
         }
         
-        // 每 1.5 秒自動抓一幀，維持系統順暢度
-        setInterval(captureFrame, 1500);
+        // 每 1.2 秒自動抓一幀，提升手機辨識靈敏度
+        setInterval(captureFrame, 1200);
     </script>
     """
     
-    img_base64_data = components.html(webcams_html, height=380)
+    # 加高 iframe 高度，防止在手機端被截斷
+    img_base64_data = components.html(webcams_html, height=450)
 
 # Python 影像解析與辨識邏輯
 if img_base64_data and isinstance(img_base64_data, str) and img_base64_data.startswith("data:image"):
     try:
-        # 強健的 Base64 格式過濾與解碼
+        # 清洗 Base64 標頭
         if "," in img_base64_data:
             encoded = img_base64_data.split(",")[1]
         else:
@@ -98,7 +110,7 @@ if img_base64_data and isinstance(img_base64_data, str) and img_base64_data.star
             
             # OCR 影像車牌辨識
             results = reader.readtext(img)
-            candidates = [r for r in results if len(r[1].strip()) >= 4 and r[2] > 0.25]
+            candidates = [r for r in results if len(r[1].strip()) >= 4 and r[2] > 0.22] # 稍微調降門檻至 22%
 
             detected_suspect_crop = None
             detected_suspect_text = ""
@@ -160,9 +172,9 @@ if img_base64_data and isinstance(img_base64_data, str) and img_base64_data.star
                 else:
                     st.write("尚未偵測到安全車牌。請將鏡頭對準車牌。")
         else:
-            st.warning("⚠️ 影像解碼失敗，正在重試中...")
+            st.warning("⚠️ 手機影像解碼失敗，正在重試中...")
     except Exception as e:
         st.error(f"⚠️ 處理即時畫面時發生錯誤: {e}")
 else:
     with col1:
-        st.info("⏳ 正在啟動相機串流並進行 AI 連結，請允許瀏覽器鏡頭權限...")
+        st.info("⏳ 正在啟動手機相機串流，請確保已允許相機存取權限...")
