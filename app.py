@@ -9,7 +9,7 @@ import streamlit.components.v1 as components
 
 st.set_page_config(page_title="AI 車牌即時監控系統", layout="wide")
 st.title("🚗 AI 智慧車牌免點擊即時自動監控系統")
-st.write("系統會自動啟動相機，每 1.5 秒自動截圖辨識，無需手動點按拍照！")
+st.write("系統已啟動相機，每 1.5 秒自動截圖辨識，無需手動點按拍照！")
 
 # 1. 載入 OCR 辨識引擎 (快取)
 @st.cache_resource
@@ -33,10 +33,14 @@ SUSPECT_PLATES = [x.strip().upper() for x in suspect_input.split(",") if x.strip
 # 4. 版面配置
 col1, col2 = st.columns([2, 1])
 
+# 利用 Streamlit 內建 text_input 接收 JS 回傳的數據，此方法完全避開 iframe 跨網域沙盒封鎖問題
+# 使用 CSS 稍微縮小外觀以保持簡潔，並放在最顯眼位置作為資料對接點
+img_base64_data = st.text_input("📷 數據同步傳輸通道 (請勿修改此欄位內容)", value="", key="raw_img_data")
+
 with col1:
     st.subheader("📸 即時監控鏡頭")
 
-    # 使用 HTML5 鏡頭與更穩定的傳輸機制
+    # HTML5 鏡頭與數據穿透機制
     js_camera_html = """<div style='position: relative; width: 100%; max-width: 640px; margin: 0 auto;'>
     <video id='video' width='100%' height='auto' autoplay playsinline style='border: 2px solid #333; border-radius: 8px; background-color: #000;'></video>
     <canvas id='canvas' width='640' height='480' style='display:none;'></canvas>
@@ -71,22 +75,45 @@ with col1:
         if (video.readyState === video.HAVE_ENOUGH_DATA) {
             context.drawImage(video, 0, 0, 640, 480);
             const dataURL = canvas.toDataURL('image/jpeg', 0.5);
-            window.parent.postMessage({
-                type: 'streamlit:setComponentValue',
-                value: dataURL
-            }, '*');
+
+            // 尋找父級 Streamlit 頁面中對應的 text_input 元素，強行注入資料並觸發 React 更新事件
+            // 這種雙向注入在 Streamlit 雲端中極為穩定，能徹底穿透 iframe 沙盒
+            const textInputs = window.parent.document.querySelectorAll('input[type="text"]');
+            let targetInput = null;
+            for (let input of textInputs) {
+                if (input.parentElement && input.parentElement.innerHTML.includes('raw_img_data')) {
+                    targetInput = input;
+                    break;
+                }
+            }
+            if (!targetInput && textInputs.length > 0) {
+                targetInput = textInputs[0];
+            }
+
+            if (targetInput) {
+                // 使用 React 特有的事件派發器，確保 Streamlit 後端能偵測到數值的即時變更
+                const lastValue = targetInput.value;
+                targetInput.value = dataURL;
+                const event = new Event('input', { bubbles: true });
+                const tracker = targetInput._valueTracker;
+                if (tracker) {
+                    tracker.setValue(lastValue);
+                }
+                targetInput.dispatchEvent(event);
+            }
         }
     }
+    // 每 1.5 秒自動拍攝一張回傳
     setInterval(sendFrame, 1500);
 </script>"""
 
-    # 使用 Streamlit 官方 html 渲染並即時監聽回傳的影像
-    img_base64_data = components.html(js_camera_html, height=450)
+    # 使用 Streamlit 官方 html 渲染前端相機串流與 JS 邏輯
+    components.html(js_camera_html, height=450)
 
 # 5. 核心 OCR 辨識邏輯
 if img_base64_data and isinstance(img_base64_data, str) and img_base64_data.startswith("data:image"):
     try:
-        # 解碼 Base64
+        # 解碼 Base64 數據
         header, encoded = img_base64_data.split(",", 1)
         img_bytes = base64.b64decode(encoded)
         np_img = np.frombuffer(img_bytes, dtype=np.uint8)
@@ -133,7 +160,7 @@ if img_base64_data and isinstance(img_base64_data, str) and img_base64_data.star
                     time_str = datetime.datetime.now().strftime("%H:%M:%S")
                     record = f"[{time_str}] {text} (信心度:{prob:.0%})"
 
-                    # 防洗版機制
+                    # 防重複寫入機制
                     is_duplicate = False
                     if st.session_state.safe_history:
                         if text in st.session_state.safe_history[0]:
