@@ -2,198 +2,165 @@ import streamlit as st
 import cv2
 import numpy as np
 import easyocr
-import pandas as pd
 import datetime
-import base64
-import streamlit.components.v1 as components
+import os
+from collections import deque
 
 st.set_page_config(page_title="AI 車牌即時監控系統", layout="wide")
-st.title("🚗 AI 智慧車牌免點擊即時自動監控系統")
-st.write("系統已啟動相機，每 1.5 秒自動截圖辨識，無需手動點按拍照！")
+st.title("🚗 AI 智慧車牌相機監控系統")
+st.write("請允許相機存取權限。在手機上會自動啟用鏡頭，拍照後系統會立刻自動進行比對與安全/警報歷史紀錄！")
 
-# 1. 載入 OCR 辨識引擎 (快取)
+# ==========================================
+# 【模型初始化】
+# ==========================================
 @st.cache_resource
 def load_ocr():
-    return easyocr.Reader(['en'], gpu=False)
+    return easyocr.Reader(['en'], gpu=False)  # 雲端採用 CPU 模式載入
 
 try:
     reader = load_ocr()
 except Exception as e:
-    st.error(f"OCR 初始化失敗: {e}")
+    st.error(f"OCR 載入失敗: {e}")
 
-# 2. 初始化 Session State 變數
+# ==========================================
+# 【Session State 狀態維持】
+# ==========================================
+if "notified_plates" not in st.session_state:
+    st.session_state.notified_plates = set()
 if "safe_history" not in st.session_state:
     st.session_state.safe_history = []
+if "recently_seen_safe_plates" not in st.session_state:
+    st.session_state.recently_seen_safe_plates = {}
 
-# 3. 側邊欄設定
+# ==========================================
+# 【側邊欄：監控設定面板】
+# ==========================================
 st.sidebar.header("⚙️ 系統設定面板")
 suspect_input = st.sidebar.text_input("🚨 監控問題車牌 (請用半形逗號分隔)", "PHE6789, TX9999")
 SUSPECT_PLATES = [x.strip().upper() for x in suspect_input.split(",") if x.strip()]
 
-# 4. 版面配置
+# 模擬原先的 Mail 寄送通知 log
+def send_alert_log_only(plate_number, image_path):
+    st.sidebar.markdown(f"""
+    <div style='background-color:#ffe6e6; padding:8px; border-radius:5px; border-left:5px solid #ff3333;'>
+        <p style='margin:0; color:#cc0000; font-weight:bold;'>🚨 [警報觸發] {plate_number}！</p>
+        <p style='margin:0; font-size:12px; color:#555;'>📸 已成功截圖存檔至: {image_path}</p>
+    </div>
+    """, unsafe_allow_html=True)
+
+# ==========================================
+# 【主要版面配置與相機輸入】
+# ==========================================
 col1, col2 = st.columns([2, 1])
 
-# 利用 Streamlit 內建 text_input 接收 JS 回傳的數據，此方法完全避開 iframe 跨網域沙盒封鎖問題
-# 使用 CSS 稍微縮小外觀以保持簡潔，並放在最顯眼位置作為資料對接點
-img_base64_data = st.text_input("📷 數據同步傳輸通道 (請勿修改此欄位內容)", value="", key="raw_img_data")
-
 with col1:
-    st.subheader("📸 即時監控鏡頭")
+    st.subheader("📸 監控畫面輸入")
+    # 使用官方支援手機端最穩定的相機擷取元件
+    img_file = st.camera_input("拍攝或擷取車牌")
 
-    # HTML5 鏡頭與數據穿透機制
-    js_camera_html = """<div style='position: relative; width: 100%; max-width: 640px; margin: 0 auto;'>
-    <video id='video' width='100%' height='auto' autoplay playsinline style='border: 2px solid #333; border-radius: 8px; background-color: #000;'></video>
-    <canvas id='canvas' width='640' height='480' style='display:none;'></canvas>
-</div>
-<script>
-    const video = document.getElementById('video');
-    const canvas = document.getElementById('canvas');
-    const context = canvas.getContext('2d');
-
-    const constraints = {
-        video: {
-            facingMode: { ideal: 'environment' },
-            width: { ideal: 640 },
-            height: { ideal: 480 }
-        }
-    };
-
-    navigator.mediaDevices.getUserMedia(constraints)
-    .then((stream) => {
-        video.srcObject = stream;
-        video.play();
-    })
-    .catch((err) => {
-        navigator.mediaDevices.getUserMedia({ video: true })
-        .then((stream) => {
-            video.srcObject = stream;
-            video.play();
-        });
-    });
-
-    function sendFrame() {
-        if (video.readyState === video.HAVE_ENOUGH_DATA) {
-            context.drawImage(video, 0, 0, 640, 480);
-            const dataURL = canvas.toDataURL('image/jpeg', 0.5);
-
-            // 尋找父級 Streamlit 頁面中對應的 text_input 元素，強行注入資料並觸發 React 更新事件
-            // 這種雙向注入在 Streamlit 雲端中極為穩定，能徹底穿透 iframe 沙盒
-            const textInputs = window.parent.document.querySelectorAll('input[type="text"]');
-            let targetInput = null;
-            for (let input of textInputs) {
-                if (input.parentElement && input.parentElement.innerHTML.includes('raw_img_data')) {
-                    targetInput = input;
-                    break;
-                }
-            }
-            if (!targetInput && textInputs.length > 0) {
-                targetInput = textInputs[0];
-            }
-
-            if (targetInput) {
-                // 使用 React 特有的事件派發器，確保 Streamlit 後端能偵測到數值的即時變更
-                const lastValue = targetInput.value;
-                targetInput.value = dataURL;
-                const event = new Event('input', { bubbles: true });
-                const tracker = targetInput._valueTracker;
-                if (tracker) {
-                    tracker.setValue(lastValue);
-                }
-                targetInput.dispatchEvent(event);
-            }
-        }
-    }
-    // 每 1.5 秒自動拍攝一張回傳
-    setInterval(sendFrame, 1500);
-</script>"""
-
-    # 使用 Streamlit 官方 html 渲染前端相機串流與 JS 邏輯
-    components.html(js_camera_html, height=450)
-
-# 5. 核心 OCR 辨識邏輯
-if img_base64_data and isinstance(img_base64_data, str) and img_base64_data.startswith("data:image"):
+# ==========================================
+# 【核心影像處理與 OCR 辨識】
+# ==========================================
+if img_file is not None:
     try:
-        # 解碼 Base64 數據
-        header, encoded = img_base64_data.split(",", 1)
-        img_bytes = base64.b64decode(encoded)
-        np_img = np.frombuffer(img_bytes, dtype=np.uint8)
-        img = cv2.imdecode(np_img, cv2.IMREAD_COLOR)
+        # 讀取並解碼圖片
+        file_bytes = np.asarray(bytearray(img_file.read()), dtype=np.uint8)
+        img = cv2.imdecode(file_bytes, cv2.IMREAD_COLOR)
+        h, w, _ = img.shape
 
-        if img is not None:
-            h, w, _ = img.shape
+        # 進行 OCR 辨識
+        results = reader.readtext(img)
+        candidates = [r for r in results if len(r[1].strip()) >= 4 and r[2] > 0.25]
 
-            # OCR 辨識車牌
-            results = reader.readtext(img)
-            # 篩選車牌候選文字 (信心度大於 20%)
-            candidates = [r for r in results if len(r[1].strip()) >= 4 and r[2] > 0.20]
+        suspect_status = []
+        detected_suspect_crop = None
+        detected_suspect_text = ""
+        overlay = img.copy()
 
-            detected_suspect_crop = None
-            detected_suspect_text = ""
-            overlay = img.copy()
+        # 定期清理超過 15 秒的安全快取
+        now = datetime.datetime.now()
+        st.session_state.recently_seen_safe_plates = {
+            plate: ts for plate, ts in st.session_state.recently_seen_safe_plates.items() 
+            if (now - ts).total_seconds() < 15.0
+        }
 
-            for res in candidates:
-                bbox, text, prob = res
-                clean_text = "".join(text.split()).upper()
+        for res in candidates:
+            bbox, text, prob = res
+            clean_text = "".join(text.split()).upper()
 
-                # 畫框與截圖範圍計算
-                xs = [int(p[0]) for p in bbox]
-                ys = [int(p[1]) for p in bbox]
-                pad = 12
-                x1, x2 = max(0, min(xs) - pad), min(w, max(xs) + pad)
-                y1, y2 = max(0, min(ys) - pad), min(h, max(ys) + pad)
+            xs = [int(p[0]) for p in bbox]
+            ys = [int(p[1]) for p in bbox]
+            pad = 12
+            x1, x2 = max(0, min(xs) - pad), min(w, max(xs) + pad)
+            y1, y2 = max(0, min(ys) - pad), min(h, max(ys) + pad)
 
-                is_suspect = any(suspect in clean_text for suspect in SUSPECT_PLATES)
+            # 比對黑名單
+            is_suspect = any(suspect in clean_text for suspect in SUSPECT_PLATES)
 
-                if is_suspect:
-                    # 繪製紅色警告框
-                    cv2.rectangle(overlay, (x1, y1), (x2, y2), (0, 0, 255), 4)
-                    cv2.putText(overlay, f"* ALERT: {text} *", (x1, max(30, y1 - 10)),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
-                    detected_suspect_crop = img[y1:y2, x1:x2]
+            if is_suspect:
+                # 🔴 異常車牌：繪製紅框與 ALERT 標記
+                cv2.rectangle(overlay, (x1, y1), (x2, y2), (0, 0, 255), 4)
+                cv2.putText(overlay, f"* ALERT: {text} *", (x1, max(25, y1 - 10)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
+
+                # 截取異常車牌局部畫面
+                crop = img[y1:y2, x1:x2]
+                if crop.size > 0:
+                    scale = 320 / max(1, crop.shape[1])
+                    new_h = max(1, int(crop.shape[0] * scale))
+                    detected_suspect_crop = cv2.resize(crop, (320, new_h), interpolation=cv2.INTER_CUBIC)
                     detected_suspect_text = text
-                else:
-                    # 繪製一般綠色框
-                    cv2.rectangle(overlay, (x1, y1), (x2, y2), (0, 255, 0), 2)
-                    cv2.putText(overlay, text, (x1, max(30, y1 - 10)),
-                                cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
 
+                suspect_status.append(f"<b style='color:red;'>🚨 異常異常：{text}</b>")
+
+                # 觸發與原先一模一樣的本機存檔機制
+                if clean_text not in st.session_state.notified_plates:
+                    now_str = datetime.datetime.now().strftime("%Y%m%d_%H%M%S")
+                    img_name = f"ALERT_{clean_text}_{now_str}.jpg"
+                    cv2.imwrite(img_name, img)  # 儲存本機截圖檔案
+                    st.session_state.notified_plates.add(clean_text)
+                    send_alert_log_only(text, img_name)
+            else:
+                # 🟢 一般安全車牌：繪製綠框與標記
+                cv2.rectangle(overlay, (x1, y1), (x2, y2), (0, 255, 0), 2)
+                cv2.putText(overlay, text, (x1, max(25, y1 - 10)),
+                            cv2.FONT_HERSHEY_SIMPLEX, 0.7, (0, 255, 0), 2)
+
+                # 15 秒重複過濾安全清單
+                if clean_text not in st.session_state.recently_seen_safe_plates:
                     time_str = datetime.datetime.now().strftime("%H:%M:%S")
                     record = f"[{time_str}] {text} (信心度:{prob:.0%})"
 
-                    # 防重複寫入機制
-                    is_duplicate = False
-                    if st.session_state.safe_history:
-                        if text in st.session_state.safe_history[0]:
-                            is_duplicate = True
-
-                    if not is_duplicate:
+                    if record not in st.session_state.safe_history:
                         st.session_state.safe_history.insert(0, record)
                         if len(st.session_state.safe_history) > 5:
                             st.session_state.safe_history.pop()
 
-            # 呈現辨識後的畫格圖
-            with col1:
-                st.image(cv2.cvtColor(overlay, cv2.COLOR_BGR2RGB), caption="🔍 即時 AI 畫格辨識疊加圖 (自動更新)", use_column_width=True)
+                    st.session_state.recently_seen_safe_plates[clean_text] = datetime.datetime.now()
 
-            # 顯示右側歷史與警報紀錄
-            with col2:
-                st.subheader("🚨 警報截圖與歷史")
-                if detected_suspect_crop is not None:
-                    st.image(cv2.cvtColor(detected_suspect_crop, cv2.COLOR_BGR2RGB), caption=f"問題車牌: {detected_suspect_text}", use_column_width=True)
-                    st.error(f"🚨 警告：偵測到可疑車輛 {detected_suspect_text}！")
-                else:
-                    st.info("安全無異常")
+        # 繪製辨識疊加圖
+        with col1:
+            st.image(cv2.cvtColor(overlay, cv2.COLOR_BGR2RGB), caption="🔍 當前 AI 車牌辨識與比對繪製圖", use_column_width=True)
 
-                st.write("🟢 安全車牌紀錄 (歷史 5 筆)")
-                if st.session_state.safe_history:
-                    for item in st.session_state.safe_history:
-                        st.code(item)
-                else:
-                    st.write("尚未偵測到車牌。請將鏡頭對準車牌。")
-        else:
-            st.warning("⚠️ 影像解碼失敗，正在重新擷取...")
+        # 右側控制台與歷史紀錄
+        with col2:
+            st.subheader("🚨 警報截圖與歷史")
+            if detected_suspect_crop is not None:
+                st.image(cv2.cvtColor(detected_suspect_crop, cv2.COLOR_BGR2RGB), caption=f"問題車牌: {detected_suspect_text}", use_column_width=True)
+                st.error(f"🚨 警告：偵測到可疑車輛 {detected_suspect_text}！")
+            else:
+                st.info("安全無異常")
+
+            # 安全歷史顯示
+            st.markdown("<h4>🟢 安全車牌紀錄 (歷史 5 筆)：</h4>", unsafe_allow_html=True)
+            if st.session_state.safe_history:
+                for item in st.session_state.safe_history:
+                    st.code(item)
+            else:
+                st.write("尚未偵測到安全車牌。")
+
     except Exception as e:
-        st.error(f"⚠️ 處理即時畫面時發生錯誤: {e}")
+        st.error(f"處理影像時發生錯誤: {e}")
 else:
     with col1:
-        st.info("⏳ 正在啟動相機串流並與 Python 進行連結，請允許鏡頭權限...")
+        st.info("⏳ 請按下方相機按鈕拍攝或上傳車牌照片進行即時 AI 比對。")
