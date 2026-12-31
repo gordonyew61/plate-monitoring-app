@@ -8,14 +8,14 @@ from collections import deque
 
 st.set_page_config(page_title="AI 車牌即時監控系統", layout="wide")
 st.title("🚗 AI 智慧車牌相機監控系統")
-st.write("請允許相機存取權限。在手機上會自動啟用鏡頭，拍照後系統會立刻自動進行比對與安全/警報歷史紀錄！")
+st.write("請允許相機權限。使用手機或電腦鏡頭對準車牌拍照，系統將自動進行比對與安全/警報歷史紀錄！")
 
 # ==========================================
 # 【模型初始化】
 # ==========================================
 @st.cache_resource
 def load_ocr():
-    return easyocr.Reader(['en'], gpu=False)  # 雲端採用 CPU 模式載入
+    return easyocr.Reader(['en'], gpu=False)  # 雲端無GPU時自動採用 CPU 模式
 
 try:
     reader = load_ocr()
@@ -34,7 +34,7 @@ if "recently_seen_safe_plates" not in st.session_state:
 
 # ==========================================
 # 【側邊欄：監控設定面板】
-# ==========================================
+# ========================================== 
 st.sidebar.header("⚙️ 系統設定面板")
 suspect_input = st.sidebar.text_input("🚨 監控問題車牌 (請用半形逗號分隔)", "PHE6789, TX9999")
 SUSPECT_PLATES = [x.strip().upper() for x in suspect_input.split(",") if x.strip()]
@@ -55,7 +55,7 @@ col1, col2 = st.columns([2, 1])
 
 with col1:
     st.subheader("📸 監控畫面輸入")
-    # 使用官方支援手機端最穩定的相機擷取元件
+    # 使用 Streamlit 官方支援手機與電腦端最穩定的原生相機擷取元件
     img_file = st.camera_input("拍攝或擷取車牌")
 
 # ==========================================
@@ -80,7 +80,7 @@ if img_file is not None:
         # 定期清理超過 15 秒的安全快取
         now = datetime.datetime.now()
         st.session_state.recently_seen_safe_plates = {
-            plate: ts for plate, ts in st.session_state.recently_seen_safe_plates.items() 
+            plate: ts for plate, ts in st.session_state.recently_seen_safe_plates.items()
             if (now - ts).total_seconds() < 15.0
         }
 
@@ -103,7 +103,7 @@ if img_file is not None:
                 cv2.putText(overlay, f"* ALERT: {text} *", (x1, max(25, y1 - 10)),
                             cv2.FONT_HERSHEY_SIMPLEX, 0.8, (0, 0, 255), 2)
 
-                # 截取異常車牌局部畫面
+                # 100% 繼承您原本的 320px 等比縮放裁切邏輯
                 crop = img[y1:y2, x1:x2]
                 if crop.size > 0:
                     scale = 320 / max(1, crop.shape[1])
@@ -120,7 +120,7 @@ if img_file is not None:
                     cv2.imwrite(img_name, img)  # 儲存本機截圖檔案
                     st.session_state.notified_plates.add(clean_text)
                     send_alert_log_only(text, img_name)
-            else:
+            else: 
                 # 🟢 一般安全車牌：繪製綠框與標記
                 cv2.rectangle(overlay, (x1, y1), (x2, y2), (0, 255, 0), 2)
                 cv2.putText(overlay, text, (x1, max(25, y1 - 10)),
